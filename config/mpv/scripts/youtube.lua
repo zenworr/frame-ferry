@@ -48,13 +48,18 @@ local SLATE = {
     color = "0x10131a",
 }
 
-local next_mode, mode, youtube_url, failed, unsupported, pause_before_error
+local next_mode, mode, youtube_url, failed, unsupported, delayed, pause_before_error
 local timer, playback_timer, stall_started, stall_reason, last_audio, last_reader
 local live_stream, timed_out, started, loaded
 local use_cookies, requires_auth, last_position, resume_position
 local showing_slate, announced_size, playlist_entry, selected_format, candidate_path, candidate_file
+-- A reduced stream (for example 360p) found on the token route; played only as the last resort.
+local reduced_path, reduced_file
 local slate = mp.create_osd_overlay("ass-events")
 local marker = "YouTube post-live DASH fragments lack reliable timing"
+local RETAINED_MARKER = "yt-dlp-mpv: limited authenticated formats; try token route"
+local REDUCED_MARKER = "yt-dlp-mpv: only a reduced combined stream; try HLS"
+local DELAYED_MARKER = "yt-dlp-mpv: media availability exceeds this route's budget; try HLS"
 local routes = {
     primary = { next = "authenticated", budget = 6, label = "Direct", notice = "Trying selected quality" },
     authenticated = {
@@ -77,6 +82,11 @@ local routes = {
         notice = "Trying the earlier stream without another extraction",
     },
     fallback = { next = "error", budget = 7, label = "Fast fallback", notice = "Trying fast fallback (maximum 1080p)" },
+    reduced = {
+        next = "error",
+        label = "Reduced quality",
+        notice = "Playing the reduced-quality stream that YouTube offered",
+    },
 }
 
 local function is_youtube(url)
@@ -196,7 +206,35 @@ local function clear_candidate()
     end
     candidate_path, candidate_file = nil, nil
 end
-mp.register_event("shutdown", clear_candidate)
+
+local function clear_reduced()
+    if reduced_file then
+        reduced_file:close()
+    end
+    reduced_path, reduced_file = nil, nil
+end
+mp.register_event("shutdown", function()
+    clear_candidate()
+    clear_reduced()
+end)
+
+-- Unlink before writing signed URLs; even SIGKILL then leaves no named metadata file.
+local function keep_metadata(stdout)
+    local ok, path = pcall(os.tmpname)
+    local file = ok and io.open(path, "w+")
+    local removed = ok and os.remove(path)
+    if file and removed then
+        local written = file:write(stdout)
+        local flushed = file:flush()
+        if written and flushed then
+            return path, file
+        end
+        file:close()
+    elseif file then
+        file:close()
+    end
+    msg.warn("Could not retain the earlier stream")
+end
 
 mp.add_hook("on_load", HOOK.prepare, function()
     cancel_timer()
@@ -226,12 +264,14 @@ mp.add_hook("on_load", HOOK.prepare, function()
     if not next_mode or mode == "primary" then
         started, use_cookies, requires_auth = mp.get_time(), false, false
         clear_candidate()
+        clear_reduced()
     end
     if mode ~= "error" and mode ~= "browser" and pause_before_error ~= nil then
         mp.set_property_bool("pause", pause_before_error)
         pause_before_error = nil
     end
-    next_mode, failed, unsupported, timed_out, loaded, last_position = nil, false, false, false, false, nil
+    next_mode, failed, unsupported, delayed, timed_out, loaded, last_position =
+        nil, false, false, false, false, false, nil
     showing_slate, announced_size = false, nil
     youtube_url = is_youtube(path) and path or nil
     mp.set_property("user-data/youtube-quality/badge", "")
@@ -247,7 +287,14 @@ mp.add_hook("on_load", HOOK.prepare, function()
     if mode ~= "browser" then
         if remaining <= 0 then
             mode = "error"
-        elseif mode ~= "error" and mode ~= "fallback" and remaining < MIN_FULL_QUALITY_BUDGET * timeout_scale then
+        elseif mode == "reduced" and remaining < MIN_RETAINED_BUDGET * timeout_scale then
+            mode = "error"
+        elseif
+            mode ~= "error"
+            and mode ~= "fallback"
+            and mode ~= "reduced"
+            and remaining < MIN_FULL_QUALITY_BUDGET * timeout_scale
+        then
             mode = "fallback"
         end
     end
@@ -265,6 +312,7 @@ mp.add_hook("on_load", HOOK.prepare, function()
     mp.set_property_bool("user-data/youtube-quality/slate", showing_slate)
     if showing_slate then
         clear_candidate()
+        clear_reduced()
         pause_before_error = mp.get_property_bool("pause", false)
         -- A lavfi URL bypasses extraction without unloading ytdl_hook.
         mp.set_property(
@@ -281,7 +329,13 @@ mp.add_hook("on_load", HOOK.prepare, function()
     if mode ~= "retained" and candidate_path then
         reserve = reserve + routes.retained.budget * timeout_scale
     end
-    local budget = math.min(routes[mode].budget * timeout_scale, remaining - reserve)
+    local budget
+    if mode == "reduced" then
+        -- The last attempt can use all remaining time.
+        budget = remaining
+    else
+        budget = math.min(routes[mode].budget * timeout_scale, remaining - reserve)
+    end
     local raw = mp.get_property_native("options/ytdl-raw-options", {})
     if mode == "hls" or mode == "fallback" then
         use_cookies = requires_auth
@@ -292,8 +346,14 @@ mp.add_hook("on_load", HOOK.prepare, function()
         raw["cookies-from-browser"] = options.cookies_browser
     end
     raw["frameferry-update"] = options.auto_update and "yes" or "no"
-    raw["frameferry-route"] = mode
-    raw["frameferry-candidate"] = mode == "retained" and candidate_path or nil
+    raw["frameferry-route"] = mode == "reduced" and "retained" or mode
+    if mode == "retained" then
+        raw["frameferry-candidate"] = candidate_path
+    elseif mode == "reduced" then
+        raw["frameferry-candidate"] = reduced_path
+    else
+        raw["frameferry-candidate"] = nil
+    end
     raw["frameferry-timeout"] = tostring(math.max(MIN_EXTRACTION_TIMEOUT, budget - EXTRACTION_MARGIN * timeout_scale))
     mp.set_property_native("file-local-options/ytdl-raw-options", raw)
     if resume_position then
@@ -309,39 +369,38 @@ mp.add_hook("on_load", HOOK.prepare, function()
     end)
 end)
 
-mp.add_hook("on_load", HOOK.retain, function()
+local function retain(late)
     local result = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
     if
         not youtube_url
         or showing_slate
-        or candidate_path
         or type(result) ~= "table"
         or result.status ~= 1
         or type(result.stdout) ~= "string"
         or result.stdout == ""
-        or not (result.stderr or ""):find("yt-dlp-mpv: limited authenticated formats; try token route", 1, true)
     then
         return
     end
-    -- Unlink before writing signed URLs; even SIGKILL then leaves no named metadata file.
-    local ok, path = pcall(os.tmpname)
-    local file = ok and io.open(path, "w+")
-    local removed = ok and os.remove(path)
-    if file and removed then
-        local written = file:write(result.stdout)
-        local flushed = file:flush()
-        if written and flushed then
-            candidate_path, candidate_file = path, file
-        else
-            file:close()
+    local stderr = result.stderr or ""
+    if not late and stderr:find(RETAINED_MARKER, 1, true) then
+        if not candidate_path then
+            candidate_path, candidate_file = keep_metadata(result.stdout)
         end
-    elseif file then
-        file:close()
-    end
-    if not candidate_path then
-        msg.warn("Could not retain the earlier stream")
+    elseif stderr:find(REDUCED_MARKER, 1, true) then
+        if not reduced_path then
+            reduced_path, reduced_file = keep_metadata(result.stdout)
+        end
+    else
+        return
     end
     mp.set_property("stream-open-filename", "memory://")
+end
+mp.add_hook("on_load", HOOK.retain, function()
+    retain(false)
+end)
+-- mpv extracts some URLs, such as youtube-nocookie.com, only after the first open fails.
+mp.add_hook("on_load_fail", HOOK.retain, function()
+    retain(true)
 end)
 
 local explicit_curl_size
@@ -424,6 +483,7 @@ end)
 mp.observe_property("user-data/mpv/ytdl/json-subprocess-result", "native", function(_, result)
     if type(result) == "table" and type(result.stderr) == "string" then
         unsupported = result.stderr:find(marker, 1, true) ~= nil
+        delayed = result.stderr:find(DELAYED_MARKER, 1, true) ~= nil
         local err = result.stderr:lower()
         requires_auth = requires_auth
             or err:find("sign in", 1, true) ~= nil
@@ -445,6 +505,8 @@ mp.observe_property("user-data/mpv/ytdl/json-subprocess-result", "native", funct
                 reason = "YouTube extraction timed out."
             elseif err:find("requested format is not available", 1, true) then
                 reason = "The requested video format is unavailable."
+            elseif delayed then
+                reason = "YouTube did not release the stream in time for this attempt."
             end
             if reason then
                 mp.set_property("user-data/youtube-quality/error", reason)
@@ -468,6 +530,7 @@ local function show_quality(_, video)
     local size = string.format("%dx%d", video.w, video.h)
     if youtube_url and loaded and size ~= announced_size then
         announced_size = size
+        msg.info(string.format("Playing %s via the %s route", size, mode))
         mp.osd_message(
             size .. " | " .. routes[mode].label .. "\nF2: quality",
             mode == "primary" and OSD_SECONDS.short or OSD_SECONDS.long
@@ -486,6 +549,9 @@ mp.register_event("end-file", function(event)
     if mode == "retained" then
         clear_candidate()
     end
+    if mode == "reduced" or not failed then
+        clear_reduced()
+    end
     if failed and loaded and not showing_slate then
         started = mp.get_time()
         if not mp.get_property_bool("demuxer-via-network", false) or mp.get_property_number("duration", 0) > 0 then
@@ -503,8 +569,11 @@ mp.add_hook("on_after_end_file", HOOK.recover, function()
     failed = false
     if not next_mode then
         next_mode = routes[mode].next
-        if unsupported and (mode == "primary" or mode == "authenticated" or mode == "token") then
+        if (unsupported or delayed) and (mode == "primary" or mode == "authenticated" or mode == "token") then
             next_mode = "hls"
+        end
+        if mode == "fallback" and reduced_path then
+            next_mode = "reduced"
         end
         if mode == "primary" and (use_cookies or options.cookies_browser == "") and next_mode == "authenticated" then
             next_mode = "token"
@@ -522,6 +591,10 @@ end)
 mp.register_event("file-loaded", function()
     cancel_timer()
     clear_candidate()
+    -- A later stall can still recover to the reduced stream, so it is kept until the item ends.
+    if mode == "reduced" then
+        clear_reduced()
+    end
     loaded = true
     watch_playback()
     mp.set_property_bool("user-data/youtube-quality/loading", false)

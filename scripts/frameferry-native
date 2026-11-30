@@ -194,7 +194,7 @@ def handle(message):
     message = validate(message)
     config = load_config()
     if not (CONFIG / 'mpv.conf').is_file():
-        raise FileNotFoundError('Frame Ferry is not set up. Run scripts/setup-frameferry.')
+        raise FileNotFoundError('Frame Ferry is not set up. Run ./scripts/install.sh.')
     if message['action'] == 'check':
         for tool in ('mpv', 'yt_dlp', 'deno'):
             supported_executable(config, tool)

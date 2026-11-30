@@ -29,6 +29,11 @@ UPDATE_SCRIPT = Path(__file__).resolve().with_name('yt-dlp-update-background')
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'frameferry'
 TOKEN_PROVIDER = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'frameferry/bgutil'
 UNSUPPORTED_POST_LIVE_MARKER = b'yt-dlp-mpv: YouTube post-live DASH fragments lack reliable timing\n'
+RETAINED_MARKER = b'yt-dlp-mpv: limited authenticated formats; try token route\n'
+REDUCED_MARKER = b'yt-dlp-mpv: only a reduced combined stream; try HLS\n'
+DELAYED_MARKER = b"yt-dlp-mpv: media availability exceeds this route's budget; try HLS\n"
+# The selector written by the native host, mpv.conf and the uosc quality menu.
+APP_SELECTION = re.compile(r'bestvideo\[height<=\?(\d+)\]\+bestaudio/best\[height<=\?\1\]')
 
 
 def is_youtube_url(value):
@@ -62,15 +67,7 @@ def with_quality_fallback(args, cookies=False, ceiling=FALLBACK_HEIGHT, token=Fa
     out = list(args)
     separator = out.index('--') if '--' in out else len(out)
     changed = False
-    for i, arg in enumerate(out[:separator]):
-        if arg in ('--format', '-f') and i + 1 < separator:
-            expression, index, prefix = out[i + 1], i + 1, ''
-        elif arg.startswith('--format='):
-            expression, index, prefix = arg.split('=', 1)[1], i, '--format='
-        elif arg.startswith('-f') and not arg.startswith('--') and len(arg) > len('-f'):
-            expression, index, prefix = arg[2:], i, '-f'
-        else:
-            continue
+    for expression, index, prefix in list(format_options(out)):
         heights = re.findall(r'height<=\??(\d+)', expression)
         height = min(ceiling, *map(int, heights)) if heights else ceiling
         fallback = selection(height, expression.startswith('bestaudio'))
@@ -93,6 +90,35 @@ def below_selected_quality(info, args):
     # YouTube's 2160p tier can be 3840x1920 for a 2:1 source.
     tier = max(info['height'], info['width'] / WIDESCREEN_ASPECT_RATIO)
     return tier < min(map(int, heights))
+
+
+def format_options(args):
+    """Yield (selector, index, prefix) for each -f/--format option before the URL separator."""
+    separator = args.index('--') if '--' in args else len(args)
+    for i, arg in enumerate(args[:separator]):
+        if arg in ('--format', '-f') and i + 1 < separator:
+            yield args[i + 1], i + 1, ''
+        elif arg.startswith('--format='):
+            yield arg.split('=', 1)[1], i, '--format='
+        elif arg.startswith('-f') and not arg.startswith('--') and len(arg) > len('-f'):
+            yield arg[2:], i, '-f'
+
+
+def only_reduced_combined_stream(info, args):
+    """Detect a response without separate streams, such as YouTube's SABR-only 360p itag 18.
+
+    Only Frame Ferry's own quality selector qualifies, so a user's format choice is never second-guessed.
+    """
+    selectors = [selector for selector, _, _ in format_options(args)]
+    if len(selectors) != 1 or not APP_SELECTION.fullmatch(selectors[0]):
+        return False
+    if info.get('is_live') or info.get('live_status') in {'is_live', 'post_live', 'is_upcoming'}:
+        return False
+    if info.get('requested_formats') or info.get('protocol') not in {'http', 'https'}:
+        return False
+    if info.get('vcodec') in {None, 'none'} or info.get('acodec') in {None, 'none'}:
+        return False
+    return below_selected_quality(info, ['-f', selectors[0]])
 
 
 def wait_until_available(info, deadline):
@@ -135,7 +161,7 @@ def extractor_worker(parent_pid, command):
     return subprocess.call(command)
 
 
-def run_captured(command, timeout=None):
+def run_captured(command, timeout):
     worker = [sys.executable, str(Path(__file__).resolve()), '--extractor-worker', str(os.getpid()), *command]
     process = subprocess.Popen(worker, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 
@@ -145,7 +171,7 @@ def run_captured(command, timeout=None):
     previous = signal.signal(signal.SIGTERM, cancel)
     try:
         try:
-            stdout, stderr = process.communicate(timeout=EXTRACTION_TIMEOUT if timeout is None else timeout)
+            stdout, stderr = process.communicate(timeout=timeout)
             return process.returncode, stdout, stderr
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
@@ -203,7 +229,9 @@ def main():
     parser.add_argument('--frameferry-update', choices=['yes', 'no'], default='no')
     options, args = parser.parse_known_args(sys.argv[1:])
     route = options.frameferry_route
-    timeout = max(MIN_EXTRACTION_TIMEOUT, min(maximum_timeout, options.frameferry_timeout))
+    # A replay opens no extractor, so it may wait as long as mpv allows within the recovery time.
+    limit = config['recovery_timeout'] if route == 'retained' else maximum_timeout
+    timeout = max(MIN_EXTRACTION_TIMEOUT, min(limit, options.frameferry_timeout))
     if route == 'retained':
         if not options.frameferry_candidate:
             parser.error('retained playback requires a candidate file')
@@ -281,13 +309,13 @@ def main():
                 if has_post_live_fragments_without_durations(info):
                     status, stdout, stderr = 1, b'', stderr + UNSUPPORTED_POST_LIVE_MARKER
                 elif cookies and route in {'primary', 'authenticated'} and below_selected_quality(info, args):
-                    status, stderr = 1, stderr + b'yt-dlp-mpv: limited authenticated formats; try token route\n'
+                    status, stderr = 1, stderr + RETAINED_MARKER
+                elif route == 'token' and only_reduced_combined_stream(info, args):
+                    status, stderr = 1, stderr + REDUCED_MARKER
                 elif not wait_until_available(info, deadline):
-                    status, stdout, stderr = (
-                        1,
-                        b'',
-                        stderr + b"yt-dlp-mpv: media availability exceeds this route's budget\n",
-                    )
+                    # YouTube delays media for pre-roll ads. A fresh extraction on a route that gets the same
+                    # ad would wait again, so mpv moves to HLS, whose client currently gets none.
+                    status, stdout, stderr = 1, b'', stderr + DELAYED_MARKER
             except (ValueError, UnicodeDecodeError):
                 pass
         sys.stdout.buffer.write(stdout)

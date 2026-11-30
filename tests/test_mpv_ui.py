@@ -22,7 +22,12 @@ class ThumbfastTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.check_thumbnail(Path(directory), include_preview=True, top_level_headers={'X-Token': 'top-secret'})
 
-    def check_thumbnail(self, root, include_preview, top_level_headers=None):
+    def test_preview_allows_only_the_sdr_gamma_filter(self):
+        for label, allowed in (('frameferry-gamma', True), ('custom', False)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                self.check_thumbnail(Path(directory), include_preview=allowed, video_filter=label)
+
+    def check_thumbnail(self, root, include_preview, top_level_headers=None, video_filter=None):
         allow_preview = include_preview and top_level_headers is None
         ui = os.environ.get('FRAME_FERRY_UI_CONFIG')
         thumbfast = Path(ui) / 'scripts/thumbfast.lua' if ui else patched_thumbfast(root)
@@ -37,7 +42,14 @@ class ThumbfastTests(unittest.TestCase):
         )
         child.chmod(0o755)
         p = Player(
-            {'primary': {'media': 'video.mp4', 'protocol': 'http', 'dynamic_range': 'SDR', 'split': allow_preview}},
+            {
+                'primary': {
+                    'media': 'video.mp4',
+                    'protocol': 'http',
+                    'dynamic_range': 'SDR',
+                    'split': allow_preview or bool(video_filter),
+                }
+            },
             video_seconds=15,
             options=(
                 f'--script={thumbfast}',
@@ -45,6 +57,7 @@ class ThumbfastTests(unittest.TestCase):
                 f'--script-opts-append=thumbfast-mpv_path={child}',
                 f'--script-opts-append=thumbfast-thumbnail={thumbnail}',
                 '--pause',
+                *([f'--vf=@{video_filter}:format:gamma=gamma2.2'] if video_filter else ()),
             ),
         )
         try:
@@ -83,7 +96,7 @@ class ThumbfastTests(unittest.TestCase):
                 candidate('custom-accept', 220, http_headers={**defaults, 'Accept': 'application/x-fixture'}),
             ]
             selected = candidate('preview', 180, http_headers=defaults if top_level_headers is None else {})
-            if include_preview:
+            if include_preview or video_filter:
                 data['formats'].append(selected)
             result['stdout'] = json.dumps(data)
             self.assertEqual(p.command('set_property', result_key, result)['error'], 'success')
@@ -92,7 +105,12 @@ class ThumbfastTests(unittest.TestCase):
             image = Path(f'{thumbnail}{p.process.pid}.bgra')
             p.wait(lambda: image.is_file() and image.stat().st_size > 0)
             args = json.loads(child_args.read_text())
-            self.assertEqual(args[-1], selected['url'] if allow_preview else data['url'])
+            if video_filter and not allow_preview:
+                # Split test media opens as an EDL; it must not be the low-resolution preview.
+                self.assertNotEqual(args[-1], selected['url'], 'preview ignored a user video filter')
+                self.assertIn(data['url'], args[-1])
+            else:
+                self.assertEqual(args[-1], selected['url'] if allow_preview else data['url'])
             log = child_log.read_text()
             self.assertNotIn('Disabling filter pad', log, 'preview padding failed')
             self.assertIn('--ytdl=no', args)

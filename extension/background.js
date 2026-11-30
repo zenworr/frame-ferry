@@ -26,7 +26,7 @@ export async function inspect(tabId) {
 function publicError(error) {
   const message = String(error?.message || error);
   if (/native messaging host|native host|specified native|access.*forbidden/i.test(message)) {
-    return 'Frame Ferry could not reach its native host. Run scripts/setup-frameferry for this browser, then reload the extension.';
+    return 'Frame Ferry could not reach its native host. Run ./scripts/install.sh for this browser, then reload the extension.';
   }
   return message;
 }

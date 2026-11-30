@@ -31,8 +31,7 @@ function buttons() {
 function showStatus(state) {
   pending = Boolean(state?.pending);
   buttons();
-  if (state && sameVideo(state.page, tab.url)) report(state.text, state.error);
-  else if (state?.interrupted) report(state.text, state.error);
+  if (state && (sameVideo(state.page, tab.url) || state.interrupted)) report(state.text, state.error);
   else report(pending ? 'A handoff from this tab is still in progress.' : '');
 }
 async function send(resume) {

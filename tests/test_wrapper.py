@@ -85,6 +85,34 @@ class FormatTests(unittest.TestCase):
             self.assertTrue(wrapper.wait_until_available({'available_at': 99}, 14))
             sleep.assert_not_called()
 
+    def test_reduced_combined_stream_needs_app_selector_and_lower_tier(self):
+        app = ['-f', 'bestvideo[height<=?2160]+bestaudio/best[height<=?2160]', '--', 'https://youtu.be/x']
+        muxed = {'protocol': 'https', 'vcodec': 'avc1.42001E', 'acodec': 'mp4a.40.2', 'width': 640, 'height': 360}
+        self.assertTrue(wrapper.only_reduced_combined_stream(muxed, app))
+        self.assertTrue(wrapper.only_reduced_combined_stream(muxed, ['--format=' + app[1]]))
+        # An unrelated option mentioning a height does not change the selected tier.
+        header = ['--add-headers', 'X-Note:height<=360', *app]
+        self.assertTrue(wrapper.only_reduced_combined_stream(muxed, header))
+        cases = {
+            'selected 360p limit': (muxed, ['-f', 'bestvideo[height<=?360]+bestaudio/best[height<=?360]']),
+            'custom selector': (muxed, ['-f', 'best[height<=?2160]/bestvideo+bestaudio']),
+            'no selector': (muxed, ['--', 'https://youtu.be/x']),
+            'user format after app selector': (muxed, [*app[:2], '--format', '18', *app[2:]]),
+            'separate streams': ({**muxed, 'requested_formats': [{}, {}]}, app),
+            'video only': ({**muxed, 'acodec': 'none'}, app),
+            'audio only': ({**muxed, 'vcodec': 'none'}, app),
+            'HLS': ({**muxed, 'protocol': 'm3u8_native'}, app),
+            'full-resolution muxed': ({**muxed, 'width': 3840, 'height': 2160}, app),
+            'wide 4K muxed': ({**muxed, 'width': 3840, 'height': 1920}, app),
+            'live flag': ({**muxed, 'is_live': True}, app),
+            'live status': ({**muxed, 'live_status': 'is_live'}, app),
+            'post-live status': ({**muxed, 'live_status': 'post_live'}, app),
+            'upcoming status': ({**muxed, 'live_status': 'is_upcoming'}, app),
+        }
+        for name, (info, args) in cases.items():
+            with self.subTest(name):
+                self.assertFalse(wrapper.only_reduced_combined_stream(info, args))
+
     def test_only_selected_post_live_fragments_are_checked(self):
         broken = {'protocol': 'http_dash_segments', 'fragments': [{}, {}, {}]}
         data = {'live_status': 'post_live', 'protocol': 'm3u8_native', 'formats': [broken]}
@@ -245,6 +273,65 @@ class ProcessTests(ExtractorFixture):
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertEqual(replay.stdout, result.stdout)
         self.assertEqual(len(self.calls()), 1)
+
+    def test_reduced_token_result_is_kept_only_on_the_token_route(self):
+        self.env['FAKE_INFO'] = json.dumps(
+            {'protocol': 'https', 'vcodec': 'avc1', 'acodec': 'mp4a', 'width': 640, 'height': 360}
+        )
+        self.install_provider()
+        app = 'bestvideo[height<=?2160]+bestaudio/best[height<=?2160]'
+        result = self.run_wrapper('-J', '--frameferry-route=token', '-f', app, '--', 'https://youtu.be/test')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'only a reduced combined stream; try HLS', result.stderr)
+        self.assertEqual(json.loads(result.stdout)['height'], 360)
+        for route in ('primary', 'hls', 'fallback'):
+            with self.subTest(route=route):
+                result = self.run_wrapper('-J', f'--frameferry-route={route}', '-f', app, '--', 'https://youtu.be/test')
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_delayed_media_points_to_hls(self):
+        self.env['FAKE_INFO'] = json.dumps({'available_at': time.time() + 60})
+        result = self.run_wrapper('-J', '--frameferry-timeout=1', '--', 'https://youtu.be/test')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b'')
+        self.assertIn(b"media availability exceeds this route's budget; try HLS", result.stderr)
+
+    def test_replay_can_wait_beyond_the_extraction_limit_within_recovery_time(self):
+        candidate = self.home / 'candidate.json'
+        # Record the replay's sleep instead of waiting 23 seconds.
+        runner = (
+            'import runpy, sys, time\n'
+            'time.sleep = lambda seconds: sys.stderr.write(f"slept {seconds:.1f}\\n")\n'
+            'sys.argv = sys.argv[1:]\n'
+            'sys.path.insert(0, sys.argv[0].rsplit("/", 1)[0])\n'
+            'runpy.run_path(sys.argv[0], run_name="__main__")\n'
+        )
+        for timeout, expected in (('29', 0), ('22', 1)):
+            with self.subTest(timeout=timeout), candidate.open('w') as metadata:
+                candidate.unlink()
+                metadata.write(json.dumps({'id': 'test', 'available_at': time.time() + 23}))
+                metadata.flush()
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        '-c',
+                        runner,
+                        str(ROOT / 'scripts/yt-dlp-mpv'),
+                        '-J',
+                        '--frameferry-route=retained',
+                        f'--frameferry-timeout={timeout}',
+                        '--frameferry-candidate',
+                        str(candidate),
+                        '--',
+                        'https://youtu.be/test',
+                    ],
+                    capture_output=True,
+                    env=self.env,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if not expected:
+                    self.assertRegex(result.stderr, rb'slept 2[23]\.\d')
 
     def test_retained_stream_checks_availability_and_invalid_files(self):
         candidate = self.home / 'candidate.json'

@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from . import player_tests
-from .helpers import ROOT
+from .helpers import ROOT, wait_for
 from .mpv_harness import URL, Player
 
 
@@ -338,6 +339,186 @@ class MpvTests(unittest.TestCase):
         p.wait_loaded('token')
         self.assertEqual((p.root / 'calls').read_text().splitlines(), ['primary', 'authenticated', 'token'])
         self.assertNotIn('frameferry-candidate', p.get('file-local-options/ytdl-raw-options'))
+
+    def test_youtube_delay_goes_straight_to_hls(self):
+        p = self.player({'primary': {'available_in': 60}})
+        p.wait_loaded('hls')
+        self.assertEqual((p.root / 'calls').read_text().splitlines(), ['primary', 'hls'])
+
+    def test_reduced_token_result_does_not_stop_before_selected_quality_hls(self):
+        reduced = {'width': 640, 'height': 360, 'protocol': 'http', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        p = self.player({'primary': 'fail', 'authenticated': 'fail', 'token': reduced})
+        p.wait_loaded('hls')
+        self.assertEqual((p.root / 'calls').read_text().splitlines(), ['primary', 'authenticated', 'token', 'hls'])
+
+    def test_reduced_stream_plays_after_hls_and_fallback_fail(self):
+        reduced = {'width': 640, 'height': 360, 'protocol': 'http', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        p = self.player({'*': 'fail', 'token': reduced}, url=URL + '?t=12.5')
+        p.wait_loaded('reduced')
+        self.assertEqual(
+            (p.root / 'calls').read_text().splitlines(), ['primary', 'authenticated', 'token', 'hls', 'fallback']
+        )
+        self.assertAlmostEqual(p.get('time-pos'), 12.5, delta=0.2)
+        self.assertFalse(Path(p.get('file-local-options/ytdl-raw-options')['frameferry-candidate']).exists())
+
+    def test_reduced_stream_plays_after_hls_stalls_and_fallback_fails(self):
+        reduced = {'width': 640, 'height': 360, 'protocol': 'http', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        p = self.player(
+            {'*': 'fail', 'token': reduced, 'hls': {'media': 'buffer', 'protocol': 'http'}},
+            options=('--script-opts-append=youtube-stall_timeout=3', '--speed=20'),
+            media_seconds=180,
+        )
+        p.wait_loaded('hls')
+        version = re.match(r'^n?(\d+)\.', p.get('ffmpeg-version'))
+        if not p.get('options/curl-enabled') and (not version or int(version[1]) < 9):
+            self.skipTest('The bounded HTTP stall fixture requires the curl backend or FFmpeg 9+')
+        p.wait_loaded('reduced', timeout=30)
+        self.assertEqual(
+            (p.root / 'calls').read_text().splitlines(), ['primary', 'authenticated', 'token', 'hls', 'fallback']
+        )
+        self.assertGreater(p.get('time-pos'), 30, 'the reduced stream did not keep the playback position')
+
+    def test_reduced_stream_survives_a_failed_signed_in_candidate(self):
+        reduced = {'width': 640, 'height': 360, 'protocol': 'http', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        signed_in = {'width': 1920, 'height': 1080, 'media': 'denied'}
+        p = self.player({'*': 'fail', 'authenticated': signed_in, 'token': reduced})
+        p.wait_loaded('reduced')
+        self.assertEqual(
+            (p.root / 'calls').read_text().splitlines(), ['primary', 'authenticated', 'token', 'hls', 'fallback']
+        )
+
+    def test_delayed_reduced_stream_waits_within_the_recovery_time(self):
+        reduced = {'width': 640, 'height': 360, 'protocol': 'http', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        p = self.player({'*': 'fail', 'token': {**reduced, 'available_in': 23}})
+        started = time.monotonic()
+        p.wait_loaded('reduced', timeout=35)
+        self.assertGreaterEqual(time.monotonic() - started, 22, 'media opened before YouTube released it')
+
+    def test_results_extracted_after_a_failed_open_follow_the_same_ladder(self):
+        reduced = {'width': 640, 'height': 360, 'protocol': 'http', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        post_live = {
+            'live_status': 'post_live',
+            'requested_formats': [{'protocol': 'http_dash_segments', 'fragments': [{}, {}, {}]}],
+        }
+        cases = (
+            ({'primary': {'media': 'video.mp4', 'split': True}}, 'primary', ['primary']),
+            ({'primary': post_live}, 'hls', ['primary', 'hls']),
+            ({'primary': {'available_in': 60}}, 'hls', ['primary', 'hls']),
+            ({'*': 'fail', 'token': reduced}, 'reduced', ['primary', 'authenticated', 'token', 'hls', 'fallback']),
+        )
+        for routes, route, calls in cases:
+            with self.subTest(route=route, calls=calls):
+                # mpv runs yt-dlp from on_load_fail for URLs outside its early list, such as youtube-nocookie.com.
+                # Excluding everything from that list sends this YouTube URL through the same late path offline.
+                p = self.player(
+                    routes, options=('--script-opts-append=ytdl_hook-include=^late-only/',), video_seconds=5
+                )
+                p.wait_loaded(route)
+                self.assertEqual((p.root / 'calls').read_text().splitlines(), calls)
+                if route == 'primary':
+                    self.assertTrue(p.get('current-tracks/video'), 'split fixture media lost its video track')
+
+    def test_delay_within_a_route_is_still_waited_inside_that_route(self):
+        p = self.player({'primary': {'available_in': 3}, '*': 'fail'})
+        started = time.monotonic()
+        p.wait_loaded('primary')
+        self.assertGreaterEqual(time.monotonic() - started, 2.5, 'media opened before YouTube released it')
+        self.assertEqual((p.root / 'calls').read_text().splitlines(), ['primary'])
+
+    def test_user_format_override_keeps_the_token_result(self):
+        reduced = {'width': 640, 'height': 360, 'protocol': 'http', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        p = self.player({'*': 'fail', 'token': reduced}, options=('--ytdl-raw-options-append=format=18',))
+        p.wait_loaded('token')
+        self.assertEqual((p.root / 'calls').read_text().splitlines(), ['primary', 'authenticated', 'token'])
+
+    def test_sdr_gamma_profiles_follow_the_source_and_are_not_saved(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        media = {}
+        for name, trc, prim in (('sdr', 'bt709', 'bt709'), ('pq', 'smpte2084', 'bt2020')):
+            media[name] = str(root / f'{name}.mkv')
+            subprocess.run(
+                [
+                    shutil.which('ffmpeg'),
+                    '-v',
+                    'error',
+                    '-f',
+                    'lavfi',
+                    '-i',
+                    'testsrc2=size=160x90:rate=10',
+                    '-t',
+                    '30',
+                    '-vf',
+                    f'setparams=color_trc={trc}:color_primaries={prim}',
+                    '-c:v',
+                    'ffv1',
+                    media[name],
+                ],
+                check=True,
+                timeout=60,
+            )
+        config = root / 'config'
+        config.mkdir()
+        conf = (ROOT / 'config/mpv/mpv.conf').read_text()
+        # Keep the shipped profile and watch-later lines; replace output, UI and user paths for a headless player.
+        (config / 'mpv.conf').write_text(
+            'vo=null\nao=null\nidle=yes\npause=yes\nload-scripts=no\nosc=no\n'
+            'save-position-on-quit=yes\nwatch-later-directory=~~/watch_later\n'
+            + conf[conf.index('watch-later-options-remove') :]
+        )
+        ipc = root / 'ipc'
+
+        def start():
+            process = subprocess.Popen(
+                [shutil.which('mpv'), f'--config-dir={config}', f'--input-ipc-server={ipc}'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.addCleanup(process.kill)
+            wait_for(ipc.exists)
+            connection = socket.socket(socket.AF_UNIX)
+            self.addCleanup(connection.close)
+            connection.connect(str(ipc))
+            reader = connection.makefile('rb')
+
+            def command(*args):
+                connection.sendall(json.dumps({'command': args, 'request_id': 1}).encode() + b'\n')
+                while True:
+                    reply = json.loads(reader.readline())
+                    if reply.get('request_id') == 1:
+                        return reply.get('data')
+
+            return process, command
+
+        process, command = start()
+
+        def load(path, gamma):
+            command('loadfile', path)
+            wait_for(lambda: command('get_property', 'path') == path)
+            wait_for(lambda: command('get_property', 'video-out-params/gamma') == gamma)
+            return [item.get('label') for item in command('get_property', 'vf')]
+
+        self.assertEqual(load(media['sdr'], 'gamma2.2'), ['frameferry-gamma'])
+        self.assertEqual(load(media['pq'], 'pq'), [])
+        self.assertEqual(load(media['sdr'], 'gamma2.2'), ['frameferry-gamma'])
+        # A filter added during SDR playback must not keep the override on HDR.
+        command('vf', 'add', '@mirror:hflip')
+        self.assertEqual(load(media['pq'], 'pq'), ['mirror'])
+        self.assertEqual(load(media['sdr'], 'gamma2.2'), ['mirror', 'frameferry-gamma'])
+        command('seek', '3', 'absolute')
+        wait_for(lambda: (command('get_property', 'time-pos') or 0) >= 2.9)
+        command('quit')
+        process.wait(timeout=5)
+        saved = ''.join(path.read_text() for path in (config / 'watch_later').iterdir())
+        self.assertIn('start=3', saved)
+        self.assertNotIn('vf=', saved, 'the automatic filter chain was saved with the position')
+        ipc.unlink(missing_ok=True)
+        process, command = start()
+        command('loadfile', media['sdr'])
+        wait_for(lambda: command('get_property', 'video-out-params/gamma') == 'gamma2.2')
+        self.assertAlmostEqual(command('get_property', 'time-pos'), 3, delta=0.2)
+        self.assertEqual([item.get('label') for item in command('get_property', 'vf')], ['frameferry-gamma'])
 
     def test_unusable_retained_stream_falls_back_without_a_loop(self):
         for metadata in ({'media': 'denied'}, {'available_at': time.time() + 3600}):

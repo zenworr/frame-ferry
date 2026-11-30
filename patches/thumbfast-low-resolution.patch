@@ -9,7 +9,7 @@
 -        vf = vf.."scale=w="..effective_w..":h="..effective_h..par..",pad=w="..effective_w..":h="..effective_h..":x=-1:y=-1,format=bgra"
 +        vf = vf.."scale=w="..effective_w..":h="..effective_h..par..",format=bgra,pad=w="..effective_w..":h="..effective_h..":x=-1:y=-1"
      end
-@@ -433,7 +434,30 @@
+@@ -433,7 +434,38 @@
      os.remove(options.thumbnail..".bgra")
  end
 
@@ -36,11 +36,19 @@
 +    return true
 +end
 +
++-- Frame Ferry's SDR transfer override changes colour only, not geometry.
++local function preview_has_no_filters()
++    for _, filter in ipairs(mp.get_property_native("vf", {})) do
++        if filter.label ~= "frameferry-gamma" then return false end
++    end
++    return true
++end
++
  local activity_timer
 
  local function spawn(time)
      if disabled then return end
-@@ -450,8 +474,29 @@
+@@ -450,8 +482,29 @@
  
      local open_filename = properties["stream-open-filename"]
      local ytdl = open_filename and properties["demuxer-via-network"] and path ~= open_filename
@@ -52,7 +60,7 @@
 +        local data = result and mp.utils.parse_json(result.stdout or "")
 +        if data and data.extractor_key == "Youtube" and not data.is_live
 +            and preview_needs_no_request_context(data)
-+            and #mp.get_property_native("vf", {}) == 0
++            and preview_has_no_filters()
 +            and mp.get_property("video-crop", "") == "" then
 +            local height = 0
 +            local protocol = ((data.requested_formats or {})[1] or data).protocol
@@ -70,7 +78,7 @@
      end
  
      remove_thumbnail_files()
-@@ -462,7 +507,7 @@
+@@ -462,7 +515,7 @@
      local args = {
          mpv_path, "--no-config", "--msg-level=all=no", "--idle", "--pause", "--keep-open=always", "--really-quiet", "--no-terminal",
          "--load-scripts=no", "--osc=no", "--ytdl=no", "--load-stats-overlay=no", "--load-osd-console=no", "--load-auto-profiles=no",

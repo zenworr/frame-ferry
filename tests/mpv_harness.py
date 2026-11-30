@@ -136,7 +136,7 @@ class Player:
             self.extractor = self.root / 'yt-dlp'
             self.extractor.write_text(
                 f'#!{sys.executable}\n'
-                + f"""import json, sys
+                + f"""import json, sys, time
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 root = Path({str(self.root)!r})
@@ -161,6 +161,9 @@ if 't' in query: info['start_time'] = float(query['t'][0])
 if isinstance(action, dict):
     info.update(action)
     action = info.pop('media', 'audio.wav')
+    # Relative availability keeps fixtures independent of the clock at file creation.
+    if 'available_in' in info:
+        info['available_at'] = time.time() + info.pop('available_in')
 base = 'http://127.0.0.1:{self.server.server_port}/'
 info['url'] = base + (action if action in ('stall', 'denied', 'header', 'buffer', 'video.mp4', 'broken-video.mp4') else 'audio.wav')
 if 'provider_chunk_size' in info:
@@ -184,10 +187,38 @@ print(json.dumps(info))
                 build.mkdir(parents=True)
                 (build / 'generate_once.js').touch()
             guard = self.root / 'network-guard.lua'
-            guard.write_text("""mp.add_hook('on_load', 30, function()
+            guard.write_text(
+                """local late_url
+mp.add_hook('on_load', 30, function()
     mp.set_property_bool('user-data/test/ready', false)
     local path = mp.get_property('stream-open-filename', '')
     if not path:find('http://127.0.0.1:', 1, true) and not path:match('^av://lavfi:') then
+        late_url = path:find('^https?://') and path or nil
+        mp.set_property('stream-open-filename', late_url and 'http://127.0.0.1:9/' or 'memory://offline-load-failure')
+    end
+end)
+-- A URL outside ytdl_hook's early list (such as youtube-nocookie.com) is extracted only after the first open
+-- fails. The closed loopback port fails offline; restore the URL before ytdl_hook's on_load_fail runs.
+mp.add_hook('on_load_fail', 5, function()
+    if late_url and mp.get_property('stream-open-filename') == 'http://127.0.0.1:9/' then
+        mp.set_property('stream-open-filename', late_url)
+    end
+    late_url = nil
+end)
+-- Late extraction then opens the extractor's media URL directly; keep it on this fixture's server.
+mp.add_hook('on_load_fail', 30, function()
+    local path = mp.get_property('stream-open-filename', '')
+    local fixture = '"""
+                + f'http://127.0.0.1:{self.server.server_port}/'
+                + """'
+    local offline = path:match('^memory://') ~= nil or path:find(fixture, 1, true) == 1
+    if path:match('^edl://') then
+        offline = true
+        for url in path:sub(#'edl://' + 1):gmatch('%a[%w+.-]*://[^;]+') do
+            offline = offline and url:find(fixture, 1, true) == 1
+        end
+    end
+    if not offline then
         mp.set_property('stream-open-filename', 'memory://offline-load-failure')
     end
 end)
@@ -197,7 +228,8 @@ end)
 mp.observe_property('user-data/youtube-quality/active', 'native', function()
     mp.set_property_bool('user-data/test/active-bool', mp.get_property_bool('user-data/youtube-quality/active', false))
 end)
-""")
+"""
+            )
             browser = self.root / 'xdg-open'
             browser.write_text(
                 f'#!{sys.executable}\nfrom pathlib import Path\nimport sys\n'
@@ -275,14 +307,15 @@ end)
         except AssertionError as error:
             raise AssertionError(self.log.read_text(errors='replace')) from error
 
-    def wait_loaded(self, route):
+    def wait_loaded(self, route, timeout=5):
         self.wait(
             lambda: (
                 self.get('user-data/youtube-quality/route') == route
                 and self.get('user-data/youtube-quality/loading') is False
                 and self.get('duration') is not None
                 and self.get('user-data/test/ready')
-            )
+            ),
+            timeout,
         )
 
     def close(self):

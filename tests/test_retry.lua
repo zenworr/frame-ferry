@@ -296,6 +296,416 @@ for _, late in ipairs({ false, true }) do
     assert(retained.route() == "error" and retained.clock <= 30, "retained stream extended the load budget")
 end
 
+local REDUCED = "yt-dlp-mpv: only a reduced combined stream; try HLS"
+local DELAYED = "yt-dlp-mpv: media availability exceeds this route's budget; try HLS"
+local function budget(p)
+    return p.timers[#p.timers].seconds
+end
+local function candidate(p)
+    return p.properties["file-local-options/ytdl-raw-options"]["frameferry-candidate"]
+end
+
+-- A YouTube ad delay that does not fit a route goes straight to HLS instead of repeating the wait.
+for _, delayed_route in ipairs({ "primary", "authenticated", "token" }) do
+    local p = player()
+    for _ = 1, 3 do
+        p.load(url)
+        if p.route() == delayed_route then
+            break
+        end
+        p.finish("error")
+    end
+    assert(p.route() == delayed_route)
+    p.result(DELAYED)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "hls", "delay on " .. delayed_route .. " did not go to HLS")
+end
+
+-- The reported incident: a 360p token result does not stop the ladder before selected-quality HLS.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "token")
+    p.result(REDUCED, "{}")
+    assert(p.properties["stream-open-filename"] == "memory://", "reduced result was opened")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "hls", "reduced token result stopped the ladder")
+    assert(candidate(p) == nil)
+    p.loaded()
+    assert(p.timers[#p.timers].killed)
+    local commands = #p.commands
+    p.finish("eof")
+    assert(#p.commands == commands)
+end
+
+-- The reduced stream plays last, after the fresh fallback with its full 7 seconds, using the remaining time.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "hls")
+    p.timeout()
+    p.load(url)
+    assert(p.route() == "fallback" and budget(p) == 7, "fallback lost time to the reduced stream")
+    p.timeout()
+    p.load(url)
+    assert(p.route() == "reduced", "reduced stream was not played after the fallback failed")
+    local path = candidate(p)
+    assert(
+        type(path) == "string" and p.properties["file-local-options/ytdl-raw-options"]["cookies-from-browser"] == nil
+    )
+    assert(p.clock + budget(p) == 30, "reduced stream did not get the remaining time")
+    p.loaded()
+    assert(not io.open(path), "reduced stream file leaked")
+end
+
+-- A failed reduced stream ends at the error screen, within the deadline.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "fallback")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "reduced")
+    p.timeout()
+    p.load(url)
+    assert(p.route() == "error" and p.clock <= 30)
+end
+
+-- No time left after the fallback: error screen, no replay.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    p.clock = 23
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "fallback")
+    p.clock = 29.5
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "error", "reduced stream started without time")
+end
+
+-- Alt+q still gets the fresh fallback first and keeps the reduced stream as the last resort.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    p.keys["Alt+q"]()
+    p.finish("stop")
+    p.load(url)
+    assert(p.route() == "fallback")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "reduced")
+end
+
+-- Ctrl+r and a quality change drop the reduced stream.
+for _, action in ipairs({ "retry", "quality" }) do
+    local p = player()
+    p.properties["ytdl-format"] = "bestvideo[height<=?2160]+bestaudio/best[height<=?2160]"
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    if action == "retry" then
+        p.load(url)
+        p.keys["Ctrl+r"]()
+        p.finish("stop")
+    else
+        p.properties["ytdl-format"] = "bestvideo[height<=?720]+bestaudio/best[height<=?720]"
+    end
+    p.load(url)
+    assert(p.route() == "primary")
+    for _ = 1, 4 do
+        p.finish("error")
+        p.load(url)
+        assert(p.route() ~= "reduced", "reduced stream leaked after " .. action)
+    end
+end
+
+-- The deadline holds at scaled limits on the reduced-stream path.
+for _, limit in ipairs({ 10, 30, 300 }) do
+    local p = player(limit)
+    p.load(url)
+    p.timeout()
+    for _ = 1, 8 do
+        p.load(url)
+        if p.route() == "error" then
+            break
+        end
+        assert(p.clock + budget(p) <= limit + 1e-9, "route exceeds the deadline at " .. limit)
+        if p.route() == "token" then
+            p.result(REDUCED, "{}")
+            p.finish("error")
+        else
+            p.timeout()
+        end
+    end
+    assert(p.route() == "error" and p.clock <= limit + 1e-9)
+end
+
+-- A signed-in candidate and a reduced token stream are both kept, each in its old place.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result("yt-dlp-mpv: limited authenticated formats; try token route", "{}")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "token")
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "hls")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "retained" and budget(p) == 2, "signed-in replay lost its place or timing")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "fallback" and budget(p) == 7)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "reduced", "signed-in candidate blocked the reduced stream")
+end
+
+-- The reduced candidate does not take the signed-in reserve from HLS (t=18 leaves 5 s for HLS).
+do
+    local p = player()
+    p.load(url)
+    p.timeout()
+    p.load(url)
+    p.timeout()
+    p.load(url)
+    assert(p.route() == "token")
+    p.clock = 18
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "hls" and budget(p) == 5, "HLS lost time to the reduced stream: " .. budget(p))
+end
+
+-- The minimum is checked when the reduced replay starts.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    p.clock = 23
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "fallback")
+    p.clock = 28.99
+    p.finish("error")
+    p.clock = 29.25
+    p.load(url)
+    assert(p.route() == "error", "reduced replay started below its minimum")
+end
+
+-- A stall after the reduced stream played ends at the error screen; the fallback is not tried again.
+do
+    local p = player()
+    p.properties.duration = 600
+    p.properties["demuxer-via-network"] = true
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "reduced")
+    p.loaded()
+    p.observe("time-pos", 65)
+    p.timers[1].killed = false
+    p.properties["paused-for-cache"] = true
+    for _ = 1, 12 do
+        p.clock = p.clock + 1
+        p.timers[1].fn()
+    end
+    p.finish("stop")
+    p.load(url)
+    assert(p.route() == "error", "stall after the reduced stream retried another route: " .. p.route())
+end
+
+-- A fallback that plays and then stalls still gets the reduced stream.
+do
+    local p = player()
+    p.properties.duration = 600
+    p.properties["demuxer-via-network"] = true
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "fallback")
+    p.loaded()
+    p.observe("time-pos", 40)
+    p.timers[1].killed = false
+    p.properties["paused-for-cache"] = true
+    for _ = 1, 12 do
+        p.clock = p.clock + 1
+        p.timers[1].fn()
+    end
+    p.finish("stop")
+    p.load(url)
+    assert(p.route() == "reduced", "reduced stream discarded when the fallback stalled: " .. p.route())
+    assert(p.properties["file-local-options/start"] == "40")
+end
+
+-- HLS or the signed-in replay can play and then stall; the reduced stream is still available afterwards.
+for _, playing in ipairs({ "hls", "retained" }) do
+    local p = player()
+    p.properties.duration = 600
+    p.properties["demuxer-via-network"] = true
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    if playing == "retained" then
+        p.result("yt-dlp-mpv: limited authenticated formats; try token route", "{}")
+    end
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "token")
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    if playing == "retained" then
+        p.finish("error")
+        p.load(url)
+    end
+    assert(p.route() == playing)
+    p.loaded()
+    p.observe("time-pos", 65)
+    p.timers[1].killed = false
+    p.properties["paused-for-cache"] = true
+    for _ = 1, 12 do
+        p.clock = p.clock + 1
+        p.timers[1].fn()
+    end
+    p.finish("stop")
+    p.load(url)
+    assert(p.route() == "fallback", playing .. " stall skipped the fallback: " .. p.route())
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "reduced", "reduced stream lost after " .. playing .. " played and stalled")
+end
+
+-- The reduced stream's file closes when the item ends normally or is stopped.
+for _, reason in ipairs({ "eof", "stop" }) do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "hls")
+    p.loaded()
+    p.finish(reason)
+    p.load(url)
+    for _ = 1, 5 do
+        p.finish("error")
+        p.load(url)
+        assert(p.route() ~= "reduced", "reduced stream outlived its item after " .. reason)
+    end
+end
+
+-- A signed-in result from late extraction is not kept, as before; only the new reduced marker is.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "authenticated")
+    p.observe("user-data/mpv/ytdl/json-subprocess-result", {
+        status = 1,
+        stderr = "yt-dlp-mpv: limited authenticated formats; try token route",
+        stdout = "{}",
+    })
+    p.hook("on_load_fail", 15)
+    p.finish("error")
+    for _, route in ipairs({ "token", "hls", "fallback" }) do
+        p.load(url)
+        assert(p.route() == route, "late signed-in result changed the ladder: " .. p.route())
+        p.finish("error")
+    end
+end
+
+-- Results that mpv extracts only after the first open fails are handled the same way.
+do
+    local p = player()
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.observe("user-data/mpv/ytdl/json-subprocess-result", { status = 1, stderr = REDUCED, stdout = "{}" })
+    p.hook("on_load_fail", 15)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "reduced", "reduced result from on_load_fail was lost")
+end
+
 for _, change in ipairs({ "item", "quality" }) do
     local p = player()
     p.properties["playlist/0/id"] = "1"
