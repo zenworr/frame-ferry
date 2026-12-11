@@ -19,6 +19,36 @@ Flatpak/Snap browsers need integration that can launch the helper outside their 
 
 Enable **Continue in mpv when opening the panel** under **Defaults & settings** to start the handoff when you click the extension icon. The panel stays open and shows the result. This setting is off by default and also applies when the keyboard shortcut opens the panel. It requests the current position regardless of the separate default playback action.
 
+## Frame Ferry configuration
+
+The installer creates `~/.config/frameferry/config.json` (under `$XDG_CONFIG_HOME` when set):
+
+```json
+{
+  "mpv": "",
+  "yt_dlp": "",
+  "deno": "",
+  "recovery_timeout": 30,
+  "startup_timeout": 38,
+  "stall_timeout": 10,
+  "http_chunk_size": 1048576,
+  "log_retention": 20,
+  "update_interval_hours": 24,
+  "proxy": ""
+}
+```
+
+- **Executables:** empty values search `PATH`, then `~/.local/bin`. Set absolute executable paths for custom installations. You can create this file before installation if the tools are not on `PATH`.
+- **Timeouts:** `recovery_timeout` sets the YouTube recovery budget (10–300 seconds). `startup_timeout` sets the native helper's startup limit (up to 600 seconds and at least 8 seconds more than recovery). The browser can time out first.
+- **Stall recovery:** `stall_timeout` is the continuous stall duration before automatic recovery (3–120 seconds).
+- **HTTP requests:** `http_chunk_size` sets the range request size for eligible recorded YouTube streams (65,536–8,388,608 bytes). Set `0` to let mpv handle request sizes.
+- **Logs and updates:** `log_retention` sets the target log count (1–1,000). `update_interval_hours` sets 1–168 hours between attempts if automatic yt-dlp updates are on.
+- **Proxy:** empty means direct access. Set an HTTP proxy such as `http://127.0.0.1:8080` for extraction and playback. HTTPS video requires CONNECT support. See the [user guide](#timeouts-logs-and-proxy) for details.
+
+Omitted settings use the defaults above. Invalid values and unknown keys are rejected with an error. Protocol limits and internal polling intervals are fixed safety constants, not user settings.
+
+These settings stay in the local helper; the extension cannot supply executable paths or proxy settings. Keep the file private if the proxy URL contains credentials. Updates preserve it. Changes apply to new handoffs; an existing updater cooldown finishes before a new interval takes effect. Run `python3 scripts/doctor --browser helium` to check the configuration without network access.
+
 ## Player settings and files
 
 Default locations follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME`:
@@ -33,7 +63,7 @@ Frame Ferry uses its own mpv configuration. Normal `mpv URL` commands still use 
 
 Software decoding is the default. If playback drops frames, use `Ctrl+h` to compare hardware decoding. HDR output depends on your driver, display, and compositor.
 
-For eligible recorded YouTube streams, [`http_chunk_size`](../README.md#frame-ferry-configuration) sets the HTTP range request size to 1 MiB by default. Frame Ferry sets it on mpv's curl backend when enabled (mpv 0.42+). Otherwise it sets it on mpv's FFmpeg transport (`lavf`) with FFmpeg 9 or later. Explicit mpv transport settings take priority; Frame Ferry also keeps limits set by mpv from provider data. Set `0` to let mpv handle request sizes.
+For eligible recorded YouTube streams, [`http_chunk_size`](#frame-ferry-configuration) sets the HTTP range request size to 1 MiB by default. Frame Ferry sets it on mpv's curl backend when enabled (mpv 0.42+). Otherwise it sets it on mpv's FFmpeg transport (`lavf`) with FFmpeg 9 or later. Explicit mpv transport settings take priority; Frame Ferry also keeps limits set by mpv from provider data. Set `0` to let mpv handle request sizes.
 
 ## Timeouts, logs, and proxy
 
@@ -68,7 +98,7 @@ Selected quality → additional access methods → earlier usable stream
 
 YouTube can hold back a stream while the browser would show a pre-roll ad. If that delay does not fit in the time of a method before HLS, recovery goes straight to HLS, which usually has no delay. Near the end of the time limit, recovery can skip HLS and use the fallback. The earlier usable stream is a lower-quality stream from the signed-in method, replayed for a short time (2 seconds by default, scaled with `recovery_timeout`) before the fallback. If the token-assisted method finds only a low-resolution combined stream (for example 360p) while your limit is higher, recovery keeps it and tries HLS and the fallback first. The kept stream plays, with the remaining time, if both fail or if playback that started on a later method stalls.
 
-Recovery has a 30-second default limit and reserves 7 seconds for the fresh fallback. A replay of an earlier usable stream has a short time limit and is skipped if it would use the fallback reserve. Changing [`recovery_timeout`](../README.md#frame-ferry-configuration) scales the route budgets and reserve. Recovery skips the signed-in route if browser cookies are not configured or the first route already used them. Account access and token support require setup below. Provider restrictions can still prevent playback.
+Recovery has a 30-second default limit and reserves 7 seconds for the fresh fallback. A replay of an earlier usable stream has a short time limit and is skipped if it would use the fallback reserve. Changing [`recovery_timeout`](#frame-ferry-configuration) scales the route budgets and reserve. Recovery skips the signed-in route if browser cookies are not configured or the first route already used them. Account access and token support require setup below. Provider restrictions can still prevent playback.
 
 During recorded YouTube playback, recovery starts after `stall_timeout` (10 seconds by default) of continuous buffering. It also starts if the video stream does not advance for that long while the audio position keeps advancing ahead of it. A fixed difference between audio and video positions does not trigger recovery on its own. Pausing, seeking, or resumed playback cancels the timer. Recovery keeps your position and tries the remaining access methods before lowering quality. If the fallback also stalls, recovery plays the kept reduced-quality stream if there is one, and otherwise stops at the error screen. Use `Alt+q` to select the fast fallback early.
 
@@ -101,7 +131,7 @@ The provider runs on demand, with no persistent server. It is installed under `~
 ## Troubleshooting
 
 - **Native host missing:** install for the correct browser/data root, reload the extension, and use **Check native host** in the popup.
-- **Missing player tools:** set absolute executable paths in [Frame Ferry configuration](../README.md#frame-ferry-configuration), or put the tools on the browser's `PATH` or in `~/.local/bin`.
+- **Missing player tools:** set absolute executable paths in [Frame Ferry configuration](#frame-ferry-configuration), or put the tools on the browser's `PATH` or in `~/.local/bin`.
 - **Playback fails:** the error message identifies the player log. Check current yt-dlp support and account requirements. Browser playback does not prove extraction will work.
 - **Shortcut does nothing:** configure it on the browser's extension-shortcuts page.
 
