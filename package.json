@@ -16,6 +16,6 @@
     "eslint": "10.15.0",
     "globals": "17.14.0",
     "prettier": "3.10.1",
-    "@johnnymorganz/stylua-bin": "2.6.0"
+    "@johnnymorganz/stylua-bin": "2.7.0"
   }
 }
