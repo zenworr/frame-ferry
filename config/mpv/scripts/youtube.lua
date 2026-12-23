@@ -329,6 +329,11 @@ mp.add_hook("on_load", HOOK.prepare, function()
     if mode ~= "retained" and candidate_path then
         reserve = reserve + routes.retained.budget * timeout_scale
     end
+    if mode == "hls" and reduced_path then
+        -- Keep at least one scaled second for HLS when both replays are pending.
+        reserve =
+            math.min(reserve + routes.retained.budget * timeout_scale, remaining - MIN_RETAINED_BUDGET * timeout_scale)
+    end
     local budget
     if mode == "reduced" then
         -- The last attempt can use all remaining time.

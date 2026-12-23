@@ -507,7 +507,23 @@ do
     assert(p.route() == "reduced", "signed-in candidate blocked the reduced stream")
 end
 
--- The reduced candidate does not take the signed-in reserve from HLS (t=18 leaves 5 s for HLS).
+-- Two pending replays must not leave HLS with a zero or negative timeout.
+do
+    local p = player()
+    p.load(url)
+    p.timeout()
+    p.load(url)
+    p.result("yt-dlp-mpv: limited authenticated formats; try token route", "{}")
+    p.finish("error")
+    p.load(url)
+    p.clock = 20
+    p.result(REDUCED, "{}")
+    p.finish("error")
+    p.load(url)
+    assert(p.route() == "hls" and budget(p) == 1, "two reserves starved HLS")
+end
+
+-- HLS reserves enough time to try the reduced stream after the full fallback budget.
 do
     local p = player()
     p.load(url)
@@ -520,7 +536,13 @@ do
     p.result(REDUCED, "{}")
     p.finish("error")
     p.load(url)
-    assert(p.route() == "hls" and budget(p) == 5, "HLS lost time to the reduced stream: " .. budget(p))
+    assert(p.route() == "hls" and budget(p) == 3, "HLS did not preserve the reduced-stream reserve")
+    p.timeout()
+    p.load(url)
+    assert(p.route() == "fallback" and budget(p) == 7, "fallback lost its full budget")
+    p.timeout()
+    p.load(url)
+    assert(p.route() == "reduced" and budget(p) == 2, "reduced stream was starved by timed-out routes")
 end
 
 -- The minimum is checked when the reduced replay starts.
