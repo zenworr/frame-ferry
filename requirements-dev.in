@@ -1,5 +1,5 @@
 # Development tools only. The runtime uses the Python standard library.
-ruff==0.17.5
+ruff==0.17.8
 shellcheck-py==0.11.0.1 ; python_version < '3.11'
 shellcheck-py==0.12.0.1 ; python_version >= '3.11'
 packaging==26.4
