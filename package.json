@@ -13,7 +13,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@johnnymorganz/stylua-bin": "2.6.0",
+    "@johnnymorganz/stylua-bin": "2.7.0",
     "eslint": "10.17.0",
     "globals": "17.15.0",
     "prettier": "3.10.3"
